@@ -1,15 +1,19 @@
 import os
 import base64
-import resend
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from email.mime.image import MIMEImage
 from dotenv import load_dotenv
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
 
 load_dotenv()
 
-RESEND_API_KEY = os.getenv("RESEND_API_KEY")
-MAIL_FROM = os.getenv("MAIL_FROM", "onboarding@resend.dev")
+GMAIL_CLIENT_ID = os.getenv("GMAIL_CLIENT_ID")
+GMAIL_CLIENT_SECRET = os.getenv("GMAIL_CLIENT_SECRET")
+GMAIL_REFRESH_TOKEN = os.getenv("GMAIL_REFRESH_TOKEN")
+GMAIL_SENDER = os.getenv("GMAIL_SENDER")
 MAIL_FROM_NAME = os.getenv("MAIL_FROM_NAME", "ALIET Techpreneur Club")
-
-resend.api_key = RESEND_API_KEY
 
 
 def _safe_print(text: str):
@@ -22,19 +26,27 @@ def _safe_print(text: str):
             pass
 
 
-def send_qr_email(
-    to_email: str,
-    student_name: str,
-    event_name: str,
-    qr_base64: str
-) -> bool:
-    if not RESEND_API_KEY:
-        _safe_print("[EMAIL ERROR] Missing RESEND_API_KEY in environment")
+def send_qr_email(to_email: str, student_name: str, event_name: str, qr_base64: str) -> bool:
+    if not all([GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET, GMAIL_REFRESH_TOKEN, GMAIL_SENDER]):
+        _safe_print("[EMAIL ERROR] Missing Gmail API env variables")
         return False
 
     try:
         if "," in qr_base64:
             qr_base64 = qr_base64.split(",", 1)[1].strip()
+
+        img_bytes = base64.b64decode(qr_base64)
+
+        msg_root = MIMEMultipart("mixed")
+        msg_root["Subject"] = f"Your Entry Pass for {event_name}"
+        msg_root["From"] = f"{MAIL_FROM_NAME} <{GMAIL_SENDER}>"
+        msg_root["To"] = to_email
+
+        msg_related = MIMEMultipart("related")
+        msg_root.attach(msg_related)
+
+        msg_alt = MIMEMultipart("alternative")
+        msg_related.attach(msg_alt)
 
         plain_body = (
             f"Hi {student_name},\n\n"
@@ -43,6 +55,7 @@ def send_qr_email(
             f"Please show this QR code at the entrance.\n\n"
             f"ALIET Techpreneur Club\n"
         )
+        msg_alt.attach(MIMEText(plain_body, "plain", "utf-8"))
 
         html_body = f"""<!DOCTYPE html>
 <html>
@@ -69,23 +82,30 @@ def send_qr_email(
     </div>
 </body>
 </html>"""
+        msg_alt.attach(MIMEText(html_body, "html", "utf-8"))
 
-        params = {
-            "from": f"{MAIL_FROM_NAME} <{MAIL_FROM}>",
-            "to": [to_email],
-            "subject": f"Your Entry Pass for {event_name}",
-            "html": html_body,
-            "text": plain_body,
-            "attachments": [
-                {
-                    "filename": "entry_pass_qr.png",
-                    "content": qr_base64,
-                }
-            ],
-        }
+        inline_img = MIMEImage(img_bytes, "png")
+        inline_img.add_header("Content-ID", "<qrcode>")
+        inline_img.add_header("Content-Disposition", "inline")
+        msg_related.attach(inline_img)
 
-        response = resend.Emails.send(params)
-        _safe_print(f"[EMAIL SUCCESS] QR Entry Pass sent to {to_email}: {response}")
+        attach_img = MIMEImage(img_bytes, "png")
+        attach_img.add_header("Content-Disposition", "attachment", filename="entry_pass_qr.png")
+        msg_root.attach(attach_img)
+
+        creds = Credentials(
+            token=None,
+            refresh_token=GMAIL_REFRESH_TOKEN,
+            client_id=GMAIL_CLIENT_ID,
+            client_secret=GMAIL_CLIENT_SECRET,
+            token_uri="https://oauth2.googleapis.com/token"
+        )
+        service = build("gmail", "v1", credentials=creds)
+
+        raw_message = base64.urlsafe_b64encode(msg_root.as_bytes()).decode()
+        service.users().messages().send(userId="me", body={"raw": raw_message}).execute()
+
+        _safe_print(f"[EMAIL SUCCESS] QR Entry Pass sent to {to_email}")
         return True
 
     except Exception as e:
